@@ -612,6 +612,51 @@ static pthread_mutex_t g_tu5_state_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct tu5_cmd_state g_tu5_cmd_states[TU5_MAX_CMD_STATES];
 static __thread struct tu5_cmd_state *tl_tu5_last_state = NULL;
 
+/* Thread-safe per-device internal resource cache (fixes RenderThread vs UploadThread races) */
+#define TU5_MAX_DEV_RES 16
+struct tu5_dev_res {
+   struct tu_device *dev;
+   pthread_mutex_t lock;
+   struct tu_bo *flush_bo;
+   struct tu_bo *blit_ts_bo;
+   struct tu_bo *dz_bo;
+   struct tu_bo *vsc_size_bo;
+   struct tu_bo *vsc_pipe_bo;
+   struct tu5_compute_pipeline *clr_pipe;
+   struct tu_bo *clr_param;
+   uint32_t clr_slot;
+   struct tu5_compute_pipeline *cp_pipe;
+   struct tu_bo *cp_param;
+   uint32_t cp_slot;
+   struct tu5_compute_pipeline *cpb_pipe;
+   struct tu_bo *cpb_param;
+   uint32_t cpb_slot;
+};
+
+static pthread_mutex_t g_tu5_dev_res_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct tu5_dev_res g_tu5_dev_res[TU5_MAX_DEV_RES];
+static uint32_t g_tu5_dev_res_cnt = 0;
+
+static struct tu5_dev_res *
+tu5_get_dev_res(struct tu_device *dev)
+{
+   pthread_mutex_lock(&g_tu5_dev_res_lock);
+   for (uint32_t i = 0; i < g_tu5_dev_res_cnt; i++) {
+      if (g_tu5_dev_res[i].dev == dev) {
+         struct tu5_dev_res *r = &g_tu5_dev_res[i];
+         pthread_mutex_unlock(&g_tu5_dev_res_lock);
+         return r;
+      }
+   }
+   uint32_t idx = (g_tu5_dev_res_cnt < TU5_MAX_DEV_RES) ? g_tu5_dev_res_cnt++ : 0;
+   struct tu5_dev_res *r = &g_tu5_dev_res[idx];
+   memset(r, 0, sizeof(*r));
+   r->dev = dev;
+   pthread_mutex_init(&r->lock, NULL);
+   pthread_mutex_unlock(&g_tu5_dev_res_lock);
+   return r;
+}
+
 static struct tu5_cmd_state *
 tu5_get_cmd_state(struct tu_cmd_buffer *cmd, bool reset)
 {
@@ -2494,23 +2539,13 @@ tu5_gpu_clear_u32(struct tu_cmd_buffer *cmd, uint64_t dst_iova,
    if (!dst_iova || dwords < 1024 || (dwords & 3u) != 0 || (dst_iova & 15u) != 0)
       return false;
 
-   static pthread_mutex_t g_clr_mtx = PTHREAD_MUTEX_INITIALIZER;
-   static struct tu_device *g_clr_dev = NULL;
-   static struct tu5_compute_pipeline *g_clr_pipe = NULL;
-   static struct tu_bo *g_clr_param = NULL;
-   static uint32_t g_clr_slot = 0;
-
-   pthread_mutex_lock(&g_clr_mtx);
-   if (g_clr_dev != cmd->device || !g_clr_pipe || !g_clr_param) {
-      g_clr_pipe = NULL;
-      g_clr_param = NULL;
-      g_clr_dev = cmd->device;
-      g_clr_slot = 0;
-
+   struct tu5_dev_res *dr = tu5_get_dev_res(cmd->device);
+   pthread_mutex_lock(&dr->lock);
+   if (!dr->clr_pipe || !dr->clr_param) {
       struct vk_shader_module *mod = (struct vk_shader_module *)
          calloc(1, sizeof(*mod) + sizeof(tu5_clear_cs_spv));
       if (!mod) {
-         pthread_mutex_unlock(&g_clr_mtx);
+         pthread_mutex_unlock(&dr->lock);
          return false;
       }
       vk_object_base_init(&cmd->device->vk, &mod->base, VK_OBJECT_TYPE_SHADER_MODULE);
@@ -2533,17 +2568,17 @@ tu5_gpu_clear_u32(struct tu_cmd_buffer *cmd, uint64_t dst_iova,
       vk_object_base_finish(&mod->base);
       free(mod);
       if (res == VK_SUCCESS && pipe_h) {
-         g_clr_pipe = (struct tu5_compute_pipeline *)(uintptr_t)pipe_h;
-         if (tu_bo_init_new(cmd->device, NULL, &g_clr_param, 4096,
+         dr->clr_pipe = (struct tu5_compute_pipeline *)(uintptr_t)pipe_h;
+         if (tu_bo_init_new(cmd->device, NULL, &dr->clr_param, 4096,
                             TU_BO_ALLOC_INTERNAL_RESOURCE, "tu5_clrparam") != VK_SUCCESS) {
-            g_clr_param = NULL;
+            dr->clr_param = NULL;
          }
       }
    }
-   struct tu5_compute_pipeline *pipe = g_clr_pipe;
-   struct tu_bo *param_bo = g_clr_param;
-   uint32_t slot = g_clr_slot++ & 127u;
-   pthread_mutex_unlock(&g_clr_mtx);
+   struct tu5_compute_pipeline *pipe = dr->clr_pipe;
+   struct tu_bo *param_bo = dr->clr_param;
+   uint32_t slot = dr->clr_slot++ & 127u;
+   pthread_mutex_unlock(&dr->lock);
 
    if (!pipe || !param_bo)
       return false;
@@ -2913,24 +2948,21 @@ tu5_CmdBeginRenderPass(VkCommandBuffer commandBuffer,
           */
          uint32_t zpitch = dimg->pitch * 4u;
          uint32_t zsize = ALIGN(zpitch * dimg->height, 4096u);
-         static pthread_mutex_t g_dz_mtx = PTHREAD_MUTEX_INITIALIZER;
-         static struct tu_device *g_dz_dev = NULL;
-         static struct tu_bo *g_dz_bo = NULL;
+         struct tu5_dev_res *dr = tu5_get_dev_res(cmd->device);
          uint64_t ziova = dimg->iova;
-         pthread_mutex_lock(&g_dz_mtx);
-         if (g_dz_dev != cmd->device || !g_dz_bo || g_dz_bo->size < zsize) {
-            g_dz_dev = cmd->device;
-            g_dz_bo = NULL;
+         pthread_mutex_lock(&dr->lock);
+         if (!dr->dz_bo || dr->dz_bo->size < zsize) {
             uint32_t alloc_sz = MAX2(zsize, 256u * 1024u);
-            if (tu_bo_init_new(cmd->device, NULL, &g_dz_bo, alloc_sz,
-                               TU_BO_ALLOC_INTERNAL_RESOURCE, "tu5_dummyz") != VK_SUCCESS)
-               g_dz_bo = NULL;
+            struct tu_bo *new_dz = NULL;
+            if (tu_bo_init_new(cmd->device, NULL, &new_dz, alloc_sz,
+                               TU_BO_ALLOC_INTERNAL_RESOURCE, "tu5_dummyz") == VK_SUCCESS)
+               dr->dz_bo = new_dz;
          }
-         if (g_dz_bo && g_dz_bo->size >= zsize)
-            ziova = g_dz_bo->iova;
+         if (dr->dz_bo && dr->dz_bo->size >= zsize)
+            ziova = dr->dz_bo->iova;
          else
             zpitch = dimg->pitch;
-         pthread_mutex_unlock(&g_dz_mtx);
+         pthread_mutex_unlock(&dr->lock);
 
          tu_cs_emit_pkt4(cs, REG_A5XX_RB_DEPTH_BUFFER_INFO, 5);
          tu_cs_emit(cs, A5XX_DEPTH5_32);
@@ -3730,22 +3762,22 @@ tu5_emit_gmem_mrt_tiled(struct tu_cs *cs, const struct tu5_image *img,
 static void
 tu5_emit_gmem_blit_event(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
 {
-   static struct tu_device *g_blit_ts_dev = NULL;
-   static struct tu_bo *g_blit_ts_bo = NULL;
-   if (g_blit_ts_dev != cmd->device || !g_blit_ts_bo) {
-      g_blit_ts_dev = cmd->device;
-      g_blit_ts_bo = NULL;
-      if (tu_bo_init_new(cmd->device, NULL, &g_blit_ts_bo, 4096,
+   struct tu5_dev_res *dr = tu5_get_dev_res(cmd->device);
+   pthread_mutex_lock(&dr->lock);
+   if (!dr->blit_ts_bo) {
+      if (tu_bo_init_new(cmd->device, NULL, &dr->blit_ts_bo, 4096,
                          TU_BO_ALLOC_INTERNAL_RESOURCE, "tu5_blitts") != VK_SUCCESS)
-         g_blit_ts_bo = NULL;
+         dr->blit_ts_bo = NULL;
    }
-   if (!g_blit_ts_bo) {
+   struct tu_bo *ts_bo = dr->blit_ts_bo;
+   pthread_mutex_unlock(&dr->lock);
+   if (!ts_bo) {
       tu_cs_emit_wfi(cs);
       return;
    }
    tu_cs_emit_pkt7(cs, CP_EVENT_WRITE, 4);
    tu_cs_emit(cs, CP_EVENT_WRITE_0_EVENT(BLIT));
-   tu_cs_emit_qw(cs, g_blit_ts_bo->iova);
+   tu_cs_emit_qw(cs, ts_bo->iova);
    tu_cs_emit(cs, 0x00000000u);
    tu_cs_emit_wfi(cs);
 }
@@ -4178,16 +4210,16 @@ tu5_CmdEndRenderPass(VkCommandBuffer commandBuffer)
    tu_cs_emit(cs, 0);
    if (st->bound_fb && st->bound_fb->color && st->bound_fb->color->iova) {
       /* Flush CCU color writes to DRAM (per fd5_emit_sysmem_fini) */
-      static struct tu_device *g_flush_dev = NULL;
-      static struct tu_bo *g_flush_bo = NULL;
-      if (g_flush_dev != cmd->device || !g_flush_bo) {
-         g_flush_dev = cmd->device;
-         g_flush_bo = NULL;
-         if (tu_bo_init_new(cmd->device, NULL, &g_flush_bo, 4096,
+      struct tu5_dev_res *dr = tu5_get_dev_res(cmd->device);
+      pthread_mutex_lock(&dr->lock);
+      if (!dr->flush_bo) {
+         if (tu_bo_init_new(cmd->device, NULL, &dr->flush_bo, 4096,
                             TU_BO_ALLOC_INTERNAL_RESOURCE, "tu5_flush") != VK_SUCCESS)
-            g_flush_bo = NULL;
+            dr->flush_bo = NULL;
       }
-      if (!g_flush_bo) {
+      struct tu_bo *flush_bo = dr->flush_bo;
+      pthread_mutex_unlock(&dr->lock);
+      if (!flush_bo) {
          tu_cs_emit_pkt7(cs, CP_EVENT_WRITE, 1);
          tu_cs_emit(cs, CP_EVENT_WRITE_0_EVENT(CACHE_FLUSH));
          tu_cs_emit_wfi(cs);
@@ -4196,7 +4228,7 @@ tu5_CmdEndRenderPass(VkCommandBuffer commandBuffer)
          st->bound_rp = NULL;
          return;
       }
-      uint64_t ts_iova = g_flush_bo->iova;
+      uint64_t ts_iova = flush_bo->iova;
       tu_cs_emit_pkt7(cs, CP_EVENT_WRITE, 4);
       tu_cs_emit(cs, CP_EVENT_WRITE_0_EVENT((enum vgt_event_type)A5XX_PC_CCU_FLUSH_COLOR_TS));
       tu_cs_emit_qw(cs, ts_iova);
@@ -4242,23 +4274,13 @@ tu5_gpu_copy2d(struct tu_cmd_buffer *cmd,
        (src_pitch_bytes & 3u) != 0 || (dst_pitch_bytes & 3u) != 0)
       return false;
 
-   static pthread_mutex_t g_cp_mtx = PTHREAD_MUTEX_INITIALIZER;
-   static struct tu_device *g_cp_dev = NULL;
-   static struct tu5_compute_pipeline *g_cp_pipe = NULL;
-   static struct tu_bo *g_cp_param = NULL;
-   static uint32_t g_cp_slot = 0;
-
-   pthread_mutex_lock(&g_cp_mtx);
-   if (g_cp_dev != cmd->device || !g_cp_pipe || !g_cp_param) {
-      g_cp_pipe = NULL;
-      g_cp_param = NULL;
-      g_cp_dev = cmd->device;
-      g_cp_slot = 0;
-
+   struct tu5_dev_res *dr = tu5_get_dev_res(cmd->device);
+   pthread_mutex_lock(&dr->lock);
+   if (!dr->cp_pipe || !dr->cp_param) {
       struct vk_shader_module *mod = (struct vk_shader_module *)
          calloc(1, sizeof(*mod) + sizeof(tu5_copy2d_cs_spv));
       if (!mod) {
-         pthread_mutex_unlock(&g_cp_mtx);
+         pthread_mutex_unlock(&dr->lock);
          return false;
       }
       vk_object_base_init(&cmd->device->vk, &mod->base, VK_OBJECT_TYPE_SHADER_MODULE);
@@ -4281,17 +4303,17 @@ tu5_gpu_copy2d(struct tu_cmd_buffer *cmd,
       vk_object_base_finish(&mod->base);
       free(mod);
       if (res == VK_SUCCESS && pipe_h) {
-         g_cp_pipe = (struct tu5_compute_pipeline *)(uintptr_t)pipe_h;
-         if (tu_bo_init_new(cmd->device, NULL, &g_cp_param, 4096,
+         dr->cp_pipe = (struct tu5_compute_pipeline *)(uintptr_t)pipe_h;
+         if (tu_bo_init_new(cmd->device, NULL, &dr->cp_param, 4096,
                             TU_BO_ALLOC_INTERNAL_RESOURCE, "tu5_cpparam") != VK_SUCCESS) {
-            g_cp_param = NULL;
+            dr->cp_param = NULL;
          }
       }
    }
-   struct tu5_compute_pipeline *pipe = g_cp_pipe;
-   struct tu_bo *param_bo = g_cp_param;
-   uint32_t slot = g_cp_slot++ & 63u;
-   pthread_mutex_unlock(&g_cp_mtx);
+   struct tu5_compute_pipeline *pipe = dr->cp_pipe;
+   struct tu_bo *param_bo = dr->cp_param;
+   uint32_t slot = dr->cp_slot++ & 63u;
+   pthread_mutex_unlock(&dr->lock);
 
    if (!pipe || !param_bo)
       return false;
@@ -4383,23 +4405,13 @@ tu5_gpu_copy2d_bytes(struct tu_cmd_buffer *cmd,
    if (!src_iova || !dst_iova || width_bytes == 0 || height == 0)
       return false;
 
-   static pthread_mutex_t g_cpb_mtx = PTHREAD_MUTEX_INITIALIZER;
-   static struct tu_device *g_cpb_dev = NULL;
-   static struct tu5_compute_pipeline *g_cpb_pipe = NULL;
-   static struct tu_bo *g_cpb_param = NULL;
-   static uint32_t g_cpb_slot = 0;
-
-   pthread_mutex_lock(&g_cpb_mtx);
-   if (g_cpb_dev != cmd->device || !g_cpb_pipe || !g_cpb_param) {
-      g_cpb_pipe = NULL;
-      g_cpb_param = NULL;
-      g_cpb_dev = cmd->device;
-      g_cpb_slot = 0;
-
+   struct tu5_dev_res *dr = tu5_get_dev_res(cmd->device);
+   pthread_mutex_lock(&dr->lock);
+   if (!dr->cpb_pipe || !dr->cpb_param) {
       struct vk_shader_module *mod = (struct vk_shader_module *)
          calloc(1, sizeof(*mod) + sizeof(tu5_copy2d_bytes_cs_spv));
       if (!mod) {
-         pthread_mutex_unlock(&g_cpb_mtx);
+         pthread_mutex_unlock(&dr->lock);
          return false;
       }
       vk_object_base_init(&cmd->device->vk, &mod->base, VK_OBJECT_TYPE_SHADER_MODULE);
@@ -4422,17 +4434,17 @@ tu5_gpu_copy2d_bytes(struct tu_cmd_buffer *cmd,
       vk_object_base_finish(&mod->base);
       free(mod);
       if (res == VK_SUCCESS && pipe_h) {
-         g_cpb_pipe = (struct tu5_compute_pipeline *)(uintptr_t)pipe_h;
-         if (tu_bo_init_new(cmd->device, NULL, &g_cpb_param, 4096,
+         dr->cpb_pipe = (struct tu5_compute_pipeline *)(uintptr_t)pipe_h;
+         if (tu_bo_init_new(cmd->device, NULL, &dr->cpb_param, 4096,
                             TU_BO_ALLOC_INTERNAL_RESOURCE, "tu5_cpbparam") != VK_SUCCESS) {
-            g_cpb_param = NULL;
+            dr->cpb_param = NULL;
          }
       }
    }
-   struct tu5_compute_pipeline *pipe = g_cpb_pipe;
-   struct tu_bo *param_bo = g_cpb_param;
-   uint32_t slot = g_cpb_slot++ & 63u;
-   pthread_mutex_unlock(&g_cpb_mtx);
+   struct tu5_compute_pipeline *pipe = dr->cpb_pipe;
+   struct tu_bo *param_bo = dr->cpb_param;
+   uint32_t slot = dr->cpb_slot++ & 63u;
+   pthread_mutex_unlock(&dr->lock);
 
    if (!pipe || !param_bo)
       return false;
