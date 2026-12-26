@@ -1,0 +1,260 @@
+diff --git a/src/freedreno/vulkan/meson.build b/src/freedreno/vulkan/meson.build
+index faccd55..b573f76 100644
+--- a/src/freedreno/vulkan/meson.build
++++ b/src/freedreno/vulkan/meson.build
+@@ -22,6 +22,7 @@ libtu_files = files(
+   'bvh/tu_bvh.h',
+   'bvh/tu_build_interface.h',
+   'layers/tu_rmv_layer.cc',
++  'tu_a5xx.cc',
+   'tu_acceleration_structure.cc',
+   'tu_autotune.cc',
+   'tu_buffer.cc',
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+index 5150165..52c7d3f 100644
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -156,6 +156,32 @@ static void
+ get_device_extensions(const struct tu_physical_device *device,
+                       struct vk_device_extension_table *ext)
+ {
++   if (device->info->chip == 5) {
++      *ext = (struct vk_device_extension_table) { .table = {
++         .KHR_driver_properties = true,
++         .KHR_external_memory = true,
++         .KHR_external_memory_fd = true,
++         .KHR_external_fence = true,
++         .KHR_external_fence_fd = true,
++         .KHR_external_semaphore = true,
++         .KHR_external_semaphore_fd = true,
++         .EXT_external_memory_dma_buf = true,
++         .EXT_queue_family_foreign = true,
++         .KHR_dedicated_allocation = true,
++         .KHR_get_memory_requirements2 = true,
++         .KHR_bind_memory2 = true,
++         .KHR_maintenance1 = true,
++#ifdef TU_USE_WSI_PLATFORM
++         .KHR_swapchain = true,
++#endif
++#if defined(ANDROID) || defined(__ANDROID__) || defined(HAVE_ANDROID_PLATFORM)
++         .ANDROID_native_buffer = true,
++         .ANDROID_external_memory_android_hardware_buffer = true,
++#endif
++      }};
++      return;
++   }
++
+    /* device->has_raytracing contains the value of the SW fuse. If the
+     * device doesn't have a fuse (i.e. a740), we have to ignore it because
+     * kgsl returns false. If it does have a fuse, enable raytracing if the
+@@ -1030,8 +1056,13 @@ tu_get_properties(struct tu_physical_device *pdevice,
+    props->maxDescriptorSetSampledImages = max_descriptor_set_size;
+    props->maxDescriptorSetStorageImages = max_descriptor_set_size;
+    props->maxDescriptorSetInputAttachments = MAX_RTS;
+-   props->maxVertexInputAttributes = pdevice->info->a6xx.vs_max_inputs_count;
+-   props->maxVertexInputBindings = pdevice->info->a6xx.vs_max_inputs_count;
++   if (pdevice->info->chip == 5) {
++      props->maxVertexInputAttributes = 16;
++      props->maxVertexInputBindings = 16;
++   } else {
++      props->maxVertexInputAttributes = pdevice->info->a6xx.vs_max_inputs_count;
++      props->maxVertexInputBindings = pdevice->info->a6xx.vs_max_inputs_count;
++   }
+    props->maxVertexInputAttributeOffset = 4095;
+    props->maxVertexInputBindingStride = 2048;
+    props->maxVertexOutputComponents = pdevice->info->a6xx.is_a702 ? 64 : 128;
+@@ -1119,22 +1150,30 @@ tu_get_properties(struct tu_physical_device *pdevice,
+    props->discreteQueuePriorities = 2;
+    props->pointSizeRange[0] = 1;
+    props->pointSizeRange[1] = 4092;
+-   props->lineWidthRange[0] = pdevice->info->a6xx.line_width_min;
+-   props->lineWidthRange[1] = pdevice->info->a6xx.line_width_max;
+-   props->pointSizeGranularity = 	0.0625;
+-   props->lineWidthGranularity =
+-      pdevice->info->a6xx.line_width_max == 1.0 ? 0.0 : 0.5;
+-   props->strictLines = !pdevice->info->a6xx.is_a702;
++   if (pdevice->info->chip == 5) {
++      props->lineWidthRange[0] = 1.0f;
++      props->lineWidthRange[1] = 127.5f;
++      props->pointSizeGranularity = 0.0625;
++      props->lineWidthGranularity = 0.5f;
++      props->strictLines = false;
++   } else {
++      props->lineWidthRange[0] = pdevice->info->a6xx.line_width_min;
++      props->lineWidthRange[1] = pdevice->info->a6xx.line_width_max;
++      props->pointSizeGranularity = 0.0625;
++      props->lineWidthGranularity =
++         pdevice->info->a6xx.line_width_max == 1.0 ? 0.0 : 0.5;
++      props->strictLines = !pdevice->info->a6xx.is_a702;
++   }
+    props->standardSampleLocations = true;
+    props->optimalBufferCopyOffsetAlignment = 128;
+    props->optimalBufferCopyRowPitchAlignment = 128;
+    props->nonCoherentAtomSize = 64;
+ 
+    props->apiVersion =
+-      tu_has_multiview(pdevice) ?
++      (pdevice->info->chip >= 6 && tu_has_multiview(pdevice)) ?
+          ((pdevice->info->chip >= 7) ? TU_API_VERSION :
+             VK_MAKE_VERSION(1, 3, VK_HEADER_VERSION))
+-         : VK_MAKE_VERSION(1, 0, VK_HEADER_VERSION);
++         : VK_MAKE_VERSION(1, 1, VK_HEADER_VERSION);
+    props->driverVersion = vk_get_driver_version();
+    props->vendorID = 0x5143;
+    props->deviceID = pdevice->dev_id.chip_id;
+@@ -1498,6 +1537,17 @@ tu_physical_device_init(struct tu_physical_device *device,
+    }
+ 
+    switch (fd_dev_gen(&device->dev_id)) {
++   case 5: {
++      device->dev_info = info;
++      device->info = &device->dev_info;
++      device->ccu_depth_offset_bypass = 0;
++      device->ccu_offset_bypass = 0;
++      device->ccu_offset_gmem = device->gmem_size;
++      device->usable_gmem_size_gmem = device->gmem_size;
++      device->usable_sets = 4;
++      device->reserved_set_idx = -1;
++      break;
++   }
+    case 6:
+    case 7: {
+       device->dev_info = info;
+@@ -1807,7 +1857,7 @@ tu_DestroyInstance(VkInstance _instance,
+ static const VkQueueFamilyProperties tu_queue_family_properties = {
+    .queueFlags =
+       VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT,
+-   .queueCount = 1,
++   .queueCount = 2,
+    .timestampValidBits = 48,
+    .minImageTransferGranularity = { 1, 1, 1 },
+ };
+@@ -2582,6 +2632,11 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
+       &dispatch_table, &tu_device_entrypoints, override_initial_entrypoints);
+ 
+    switch (fd_dev_gen(&physical_device->dev_id)) {
++   case 5: {
++      extern void tu_a5xx_override_entrypoints(struct vk_device_dispatch_table *table);
++      tu_a5xx_override_entrypoints(&dispatch_table);
++      break;
++   }
+    case 6:
+       vk_device_dispatch_table_from_entrypoints(
+          &dispatch_table, &tu_device_entrypoints_a6xx, false);
+@@ -2698,13 +2753,13 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
+ 
+    {
+       struct ir3_compiler_options ir3_options = {
+-         .push_ubo_with_preamble = true,
++         .push_ubo_with_preamble = physical_device->info->chip >= 6,
+          .disable_cache = true,
+          .bindless_fb_read_descriptor = -1,
+          .bindless_fb_read_slot = -1,
+-         .storage_16bit = physical_device->info->a6xx.storage_16bit,
+-         .storage_8bit = physical_device->info->a7xx.storage_8bit,
+-         .shared_push_consts = !TU_DEBUG(PUSH_CONSTS_PER_STAGE),
++         .storage_16bit = physical_device->info->chip >= 6 && physical_device->info->a6xx.storage_16bit,
++         .storage_8bit = physical_device->info->chip >= 7 && physical_device->info->a7xx.storage_8bit,
++         .shared_push_consts = physical_device->info->chip >= 6 && !TU_DEBUG(PUSH_CONSTS_PER_STAGE),
+          .uche_trap_base = physical_device->uche_trap_base,
+       };
+       device->compiler = ir3_compiler_create(
+@@ -2775,21 +2830,23 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
+ 
+    global = (struct tu6_global *)device->global_bo->map;
+    device->global_bo_map = global;
+-   tu_init_clear_blit_shaders(device);
++   if (physical_device->info->chip != 5) {
++      tu_init_clear_blit_shaders(device);
+ 
+-   if (device->vk.enabled_features.accelerationStructure &&
+-       device->vk.enabled_features.nullDescriptor) {
+-      result = tu_init_null_accel_struct(device);
+-      if (result != VK_SUCCESS) {
+-         vk_startup_errorf(device->instance, result, "null acceleration struct");
+-         goto fail_null_accel_struct;
++      if (device->vk.enabled_features.accelerationStructure &&
++          device->vk.enabled_features.nullDescriptor) {
++         result = tu_init_null_accel_struct(device);
++         if (result != VK_SUCCESS) {
++            vk_startup_errorf(device->instance, result, "null acceleration struct");
++            goto fail_null_accel_struct;
++         }
+       }
+-   }
+ 
+-   result = tu_init_empty_shaders(device);
+-   if (result != VK_SUCCESS) {
+-      vk_startup_errorf(device->instance, result, "empty shaders");
+-      goto fail_empty_shaders;
++      result = tu_init_empty_shaders(device);
++      if (result != VK_SUCCESS) {
++         vk_startup_errorf(device->instance, result, "empty shaders");
++         goto fail_empty_shaders;
++      }
+    }
+ 
+    global->predicate = 0;
+@@ -2803,10 +2860,12 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
+    /* initialize to ones so ffs can be used to find unused slots */
+    BITSET_ONES(device->custom_border_color);
+ 
+-   result = tu_init_dynamic_rendering(device);
+-   if (result != VK_SUCCESS) {
+-      vk_startup_errorf(device->instance, result, "dynamic rendering");
+-      goto fail_dynamic_rendering;
++   if (physical_device->info->chip != 5) {
++      result = tu_init_dynamic_rendering(device);
++      if (result != VK_SUCCESS) {
++         vk_startup_errorf(device->instance, result, "dynamic rendering");
++         goto fail_dynamic_rendering;
++      }
+    }
+ 
+    device->mem_cache = vk_pipeline_cache_create(&device->vk, &pcc_info,
+@@ -2851,17 +2910,19 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
+       }
+    }
+ 
+-   result = tu_init_bin_preamble(device);
+-   if (result != VK_SUCCESS)
+-      goto fail_bin_preamble;
++   if (physical_device->info->chip != 5) {
++      result = tu_init_bin_preamble(device);
++      if (result != VK_SUCCESS)
++         goto fail_bin_preamble;
+ 
+-   if (physical_device->info->a7xx.cmdbuf_start_a725_quirk) {
+-         result = tu_init_cmdbuf_start_a725_quirk(device);
+-         if (result != VK_SUCCESS)
+-            goto fail_a725_workaround;
+-   }
++      if (physical_device->info->a7xx.cmdbuf_start_a725_quirk) {
++            result = tu_init_cmdbuf_start_a725_quirk(device);
++            if (result != VK_SUCCESS)
++               goto fail_a725_workaround;
++      }
+ 
+-   tu_init_dbg_reg_stomper(device);
++      tu_init_dbg_reg_stomper(device);
++   }
+ 
+    /* Initialize a condition variable for timeline semaphore */
+    pthread_condattr_t condattr;
+@@ -3019,11 +3080,13 @@ tu_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+    if (device->wave_pvtmem_bo.bo)
+       tu_bo_finish(device, device->wave_pvtmem_bo.bo);
+ 
+-   tu_destroy_clear_blit_shaders(device);
++   if (device->physical_device->info->chip != 5) {
++      tu_destroy_clear_blit_shaders(device);
+ 
+-   tu_destroy_empty_shaders(device);
++      tu_destroy_empty_shaders(device);
+ 
+-   tu_destroy_dynamic_rendering(device);
++      tu_destroy_dynamic_rendering(device);
++   }
+ 
+    vk_meta_device_finish(&device->vk, &device->meta);
+ 

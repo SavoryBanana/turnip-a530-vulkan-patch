@@ -1,0 +1,19 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(std430, binding = 0) buffer Src { uint data[]; } src;
+layout(std430, binding = 1) buffer Dst { uint data[]; } dst;
+layout(std430, binding = 2) buffer Param {
+    uint src_off_dw;
+    uint dst_off_dw;
+    uint src_pitch_dw;
+    uint dst_pitch_dw;
+    uint width_dw;
+    uint height;
+} param;
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    if (x < param.width_dw && y < param.height)
+        dst.data[param.dst_off_dw + y * param.dst_pitch_dw + x] =
+            src.data[param.src_off_dw + y * param.src_pitch_dw + x];
+}

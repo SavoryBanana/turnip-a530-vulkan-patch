@@ -1,0 +1,44 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(std430, binding = 0) buffer Src { uint data[]; } src;
+layout(std430, binding = 1) buffer Dst { uint data[]; } dst;
+layout(std430, binding = 2) buffer Param {
+    uint src_off_b;
+    uint dst_off_b;
+    uint src_pitch_b;
+    uint dst_pitch_b;
+    uint width_b;
+    uint height;
+} param;
+
+uint read_byte(uint off) {
+    uint w = src.data[off >> 2];
+    return (w >> ((off & 3u) * 8u)) & 0xffu;
+}
+
+void main() {
+    uint dw_x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    if (y >= param.height) return;
+    uint dst_row_start = param.dst_off_b + y * param.dst_pitch_b;
+    uint dst_row_end = dst_row_start + param.width_b;
+    uint first_dw = dst_row_start >> 2;
+    uint last_dw = (dst_row_end - 1u) >> 2;
+    uint dw_idx = first_dw + dw_x;
+    if (dw_idx > last_dw) return;
+    uint base_b = dw_idx << 2;
+    uint old_w = dst.data[dw_idx];
+    uint out_w = 0u;
+    for (uint i = 0u; i < 4u; i++) {
+        uint db = base_b + i;
+        uint b;
+        if (db >= dst_row_start && db < dst_row_end) {
+            uint sx = db - dst_row_start;
+            b = read_byte(param.src_off_b + y * param.src_pitch_b + sx);
+        } else {
+            b = (old_w >> (i * 8u)) & 0xffu;
+        }
+        out_w |= (b << (i * 8u));
+    }
+    dst.data[dw_idx] = out_w;
+}

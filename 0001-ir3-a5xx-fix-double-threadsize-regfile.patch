@@ -1,0 +1,35 @@
+diff --git a/src/freedreno/ir3/ir3.c b/src/freedreno/ir3/ir3.c
+index 82bf82c..b7f951b 100644
+--- a/src/freedreno/ir3/ir3.c
++++ b/src/freedreno/ir3/ir3.c
+@@ -264,6 +264,12 @@ ir3_should_double_threadsize(struct ir3_shader_variant *v, unsigned regs_count)
+        * rate made it worth it regardless.
+        */
+       if (uses_significant_16bit_alu(v)) {
++         /* On a4xx-a5xx, 24 or more full GPRs (FULLREGFOOTPRINT >= 24)
++          * requires TWO_QUADS instead of FOUR_QUADS (see a5xx.xml);
++          * using FOUR_QUADS at 24 full GPRs hangs Adreno 530.
++          */
++         if (compiler->gen < 6)
++            return regs_count * 2 < compiler->reg_size_vec4;
+          /* Check that doubling the threadsize wouldn't exceed the regfile size */
+          return regs_count * 2 <= compiler->reg_size_vec4;
+       } else {
+@@ -580,12 +586,14 @@ ir3_collect_info(struct ir3_shader_variant *v)
+       }
+    }
+ 
+-   /* TODO: for a5xx and below, is there a separate regfile for
+-    * half-registers?
++   /* On a5xx+, half-registers share the register file footprint for
++    * double_threadsize (FOUR_QUADS) eligibility; ignoring them allows
++    * high full+half register shaders (e.g. 23 full + 45 half) to launch
++    * in FOUR_QUADS and hang Adreno 530.
+     */
+    unsigned regs_count =
+       info->max_reg + 1 +
+-      (compiler->gen >= 6 ? ((info->max_half_reg + 2) / 2) : 0);
++      (compiler->gen >= 5 ? ((info->max_half_reg + 2) / 2) : 0);
+ 
+    info->double_threadsize = ir3_should_double_threadsize(v, regs_count);
+ 

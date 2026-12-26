@@ -1,0 +1,15 @@
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_screen.c b/src/gallium/drivers/freedreno/a5xx/fd5_screen.c
+index cb542a4..34914d2 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_screen.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_screen.c
+@@ -67,6 +67,10 @@ fd5_screen_is_format_supported(struct pipe_screen *pscreen,
+          PIPE_BIND_SCANOUT | PIPE_BIND_SHARED)) &&
+        (fd5_pipe2color(format) != RB5_NONE) &&
+        (fd5_pipe2tex(format) != TFMT5_NONE)) {
++      /* Adreno 530 hangs in GMEM RB when rendering 4x MSAA sub-4-byte
++       * (R8/A8/R8G8/R16) render targets (e.g. Skia/HWUI path & mask passes). */
++      if (sample_count > 1 && util_format_get_blocksize(format) < 4)
++         return false;
+       retval |= usage & (PIPE_BIND_RENDER_TARGET | PIPE_BIND_DISPLAY_TARGET |
+                          PIPE_BIND_SCANOUT | PIPE_BIND_SHARED);
+    }
