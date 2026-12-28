@@ -97,6 +97,12 @@ extern "C" {
 #define REG_A5XX_GRAS_SC_VIEWPORT_SCISSOR_TL_0 0x0000e0ca
 #define REG_A5XX_GRAS_SC_WINDOW_SCISSOR_TL     0x0000e0ea
 #define REG_A5XX_GRAS_LRZ_CNTL                 0x0000e100
+#define REG_A5XX_GRAS_LRZ_BUFFER_BASE_LO       0x0000e101
+#define REG_A5XX_GRAS_LRZ_BUFFER_PITCH         0x0000e103
+#define REG_A5XX_GRAS_LRZ_FAST_CLEAR_BASE_LO   0x0000e104
+#define A5XX_GRAS_LRZ_CNTL_ENABLE              0x00000001u
+#define A5XX_GRAS_LRZ_CNTL_LRZ_WRITE           0x00000002u
+#define A5XX_GRAS_LRZ_CNTL_GREATER             0x00000004u
 #define REG_A5XX_RB_CNTL                       0x0000e140
 #define REG_A5XX_RB_RENDER_CNTL                0x0000e141
 #define REG_A5XX_RB_RAS_MSAA_CNTL              0x0000e142
@@ -269,6 +275,7 @@ struct tu5_tex_binding {
    VkFormat format;
    uint32_t width;
    uint32_t height;
+   uint32_t samples;
    uint32_t pitch;
    uint32_t pitchalign_val; /* fdl_cpp_shift (0=64B, 1=128B, 2=256B, 3=512B) */
    uint32_t layer_size;
@@ -337,6 +344,7 @@ struct tu5_image {
    uint32_t bpp;
    uint32_t width;
    uint32_t height;
+   uint32_t samples;
    uint32_t pitch;
    uint32_t pitchalign_val; /* fdl5: cpp_shift (pitchalign - 6) */
    uint32_t size;
@@ -347,6 +355,11 @@ struct tu5_image {
    uint32_t layer_size;
    struct tu_bo *nv12_rgba_bo;
    uint32_t nv12_rgba_pitch;
+   struct tu_bo *lrz_bo;
+   uint32_t lrz_pitch;
+   uint32_t lrz_height;
+   bool lrz_valid;
+   uint32_t lrz_dir; /* 0 = unset, 1 = LESS/LEQUAL, 2 = GREATER/GEQUAL */
    uint64_t iova;
    struct tu_bo *bo;
 };
@@ -604,10 +617,36 @@ struct tu5_image_view {
    uint32_t layer_count;
 };
 
+#define TU5_MAX_MRTS 8
+
+static bool
+tu5_vkfmt_is_depth_stencil(VkFormat fmt)
+{
+   switch (fmt) {
+   case VK_FORMAT_D16_UNORM:
+   case VK_FORMAT_X8_D24_UNORM_PACK32:
+   case VK_FORMAT_D32_SFLOAT:
+   case VK_FORMAT_S8_UINT:
+   case VK_FORMAT_D16_UNORM_S8_UINT:
+   case VK_FORMAT_D24_UNORM_S8_UINT:
+   case VK_FORMAT_D32_SFLOAT_S8_UINT:
+      return true;
+   default:
+      return false;
+   }
+}
+
 struct tu5_render_pass {
    struct vk_object_base base;
    VkAttachmentLoadOp load_op;
+   uint32_t color_count;
+   VkAttachmentLoadOp color_load_op[TU5_MAX_MRTS];
+   uint32_t color_att_idx[TU5_MAX_MRTS];
+   uint32_t samples;
+   bool has_resolve;
+   uint32_t resolve_att_idx;
    bool has_depth;
+   uint32_t depth_att_idx;
    VkFormat depth_format;
    VkAttachmentLoadOp depth_load_op;
    VkAttachmentLoadOp stencil_load_op;
@@ -616,7 +655,11 @@ struct tu5_render_pass {
 struct tu5_framebuffer {
    struct vk_object_base base;
    struct tu5_image *color;
+   uint32_t color_count;
+   struct tu5_image *colors[TU5_MAX_MRTS];
+   struct tu5_image *resolve;
    struct tu5_image *depth;
+   uint32_t samples;
    uint32_t width;
    uint32_t height;
 };
@@ -665,6 +708,11 @@ struct tu5_gfx_pipeline {
    VkVertexInputBindingDescription vb_bindings[TU5_MAX_VTX_BUFS];
    uint32_t vtx_attr_count;
    VkVertexInputAttributeDescription vtx_attrs[TU5_MAX_VTX_ATTRS];
+   uint32_t mrt_count;
+   uint32_t color_regid[TU5_MAX_MRTS];
+   uint32_t mrt_write_mask[TU5_MAX_MRTS];
+   bool mrt_blend_enable[TU5_MAX_MRTS];
+   VkPipelineColorBlendAttachmentState mrt_blend_att[TU5_MAX_MRTS];
    bool blend_enable;
    VkPipelineColorBlendAttachmentState blend_att;
    float blend_constants[4];
@@ -2058,6 +2106,14 @@ tu5_CreateImage(VkDevice device,
    img->bpp = tu5_vkfmt_bpp(pCreateInfo->format);
    img->width = pCreateInfo->extent.width;
    img->height = pCreateInfo->extent.height;
+   /* Per fd5_screen.c: keep sub-4-byte formats at 1x MSAA */
+   uint32_t req_samples = (uint32_t)pCreateInfo->samples;
+   if (img->bpp >= 4u && req_samples >= 4u)
+      img->samples = 4u;
+   else if (img->bpp >= 4u && req_samples >= 2u)
+      img->samples = 2u;
+   else
+      img->samples = 1u;
 
    uint32_t bw = 1, bh = 1, bbytes = img->bpp;
    bool is_compressed = tu5_vkfmt_block_info(pCreateInfo->format, &bw, &bh, &bbytes);
@@ -2120,7 +2176,7 @@ tu5_CreateImage(VkDevice device,
       img->array_layers = layers;
       img->pitch = img->mip_pitch[0];
       img->pitchalign_val = cpp_shift;
-      img->layer_size = ALIGN(off, 4096u);
+      img->layer_size = ALIGN(off * img->samples, 4096u);
       img->size = img->layer_size * layers;
    }
 
@@ -2165,6 +2221,27 @@ tu5_CreateImage(VkDevice device,
       }
    }
 
+   /* Exact fdl5_lrz_layout_init() for depth images (excluding stencil-only S8_UINT) */
+   if (tu5_vkfmt_is_depth_stencil(img->format) && img->format != VK_FORMAT_S8_UINT &&
+       img->width > 0 && img->height > 0 && img->width <= 4096 && img->height <= 4096) {
+      uint32_t lp = ALIGN(DIV_ROUND_UP(img->width, 8u), 64u);
+      uint32_t lh = DIV_ROUND_UP(img->height, 8u);
+      if (img->samples >= 4u) {
+         lp *= 2u;
+         lh *= 2u;
+      } else if (img->samples >= 2u) {
+         lh *= 2u;
+      }
+      uint32_t lsz = ALIGN(lp * lh * 2u + 0x1000u, 4096u);
+      if (tu_bo_init_new(dev, NULL, &img->lrz_bo, lsz,
+                         TU_BO_ALLOC_INTERNAL_RESOURCE, "tu5_lrz") == VK_SUCCESS) {
+         img->lrz_pitch = lp;
+         img->lrz_height = lh;
+         img->lrz_valid = false;
+         img->lrz_dir = 0;
+      }
+   }
+
    *pImage = (VkImage)(uintptr_t)img;
    return VK_SUCCESS;
 }
@@ -2180,6 +2257,8 @@ tu5_DestroyImage(VkDevice device,
       return;
    if (img->nv12_rgba_bo)
       tu_bo_finish(dev, img->nv12_rgba_bo);
+   if (img->lrz_bo)
+      tu_bo_finish(dev, img->lrz_bo);
    if (img->bo)
       tu_bo_finish(dev, img->bo);
    vk_object_base_finish(&img->base);
@@ -2338,14 +2417,24 @@ tu5_CreateRenderPass(VkDevice device,
    if (!rp)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    vk_object_base_init(&dev->vk, &rp->base, VK_OBJECT_TYPE_RENDER_PASS);
-   if (pCreateInfo->attachmentCount > 0 && pCreateInfo->pAttachments)
-      rp->load_op = pCreateInfo->pAttachments[0].loadOp;
-   if (pCreateInfo->attachmentCount > 1 && pCreateInfo->pAttachments) {
-      rp->has_depth = true;
-      rp->depth_format = pCreateInfo->pAttachments[1].format;
-      rp->depth_load_op = pCreateInfo->pAttachments[1].loadOp;
-      rp->stencil_load_op = pCreateInfo->pAttachments[1].stencilLoadOp;
+   for (uint32_t a = 0; a < pCreateInfo->attachmentCount && pCreateInfo->pAttachments; a++) {
+      const VkAttachmentDescription *att = &pCreateInfo->pAttachments[a];
+      if (tu5_vkfmt_is_depth_stencil(att->format)) {
+         if (!rp->has_depth) {
+            rp->has_depth = true;
+            rp->depth_att_idx = a;
+            rp->depth_format = att->format;
+            rp->depth_load_op = att->loadOp;
+            rp->stencil_load_op = att->stencilLoadOp;
+         }
+      } else if (rp->color_count < TU5_MAX_MRTS) {
+         rp->color_att_idx[rp->color_count] = a;
+         rp->color_load_op[rp->color_count] = att->loadOp;
+         rp->color_count++;
+      }
    }
+   if (rp->color_count > 0)
+      rp->load_op = rp->color_load_op[0];
    *pRenderPass = (VkRenderPass)(uintptr_t)rp;
    return VK_SUCCESS;
 }
@@ -2361,14 +2450,24 @@ tu5_CreateRenderPass2(VkDevice device,
    if (!rp)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    vk_object_base_init(&dev->vk, &rp->base, VK_OBJECT_TYPE_RENDER_PASS);
-   if (pCreateInfo->attachmentCount > 0 && pCreateInfo->pAttachments)
-      rp->load_op = pCreateInfo->pAttachments[0].loadOp;
-   if (pCreateInfo->attachmentCount > 1 && pCreateInfo->pAttachments) {
-      rp->has_depth = true;
-      rp->depth_format = pCreateInfo->pAttachments[1].format;
-      rp->depth_load_op = pCreateInfo->pAttachments[1].loadOp;
-      rp->stencil_load_op = pCreateInfo->pAttachments[1].stencilLoadOp;
+   for (uint32_t a = 0; a < pCreateInfo->attachmentCount && pCreateInfo->pAttachments; a++) {
+      const VkAttachmentDescription2 *att = &pCreateInfo->pAttachments[a];
+      if (tu5_vkfmt_is_depth_stencil(att->format)) {
+         if (!rp->has_depth) {
+            rp->has_depth = true;
+            rp->depth_att_idx = a;
+            rp->depth_format = att->format;
+            rp->depth_load_op = att->loadOp;
+            rp->stencil_load_op = att->stencilLoadOp;
+         }
+      } else if (rp->color_count < TU5_MAX_MRTS) {
+         rp->color_att_idx[rp->color_count] = a;
+         rp->color_load_op[rp->color_count] = att->loadOp;
+         rp->color_count++;
+      }
    }
+   if (rp->color_count > 0)
+      rp->load_op = rp->color_load_op[0];
    *pRenderPass = (VkRenderPass)(uintptr_t)rp;
    return VK_SUCCESS;
 }
@@ -2408,23 +2507,46 @@ tu5_CmdBeginRendering(VkCommandBuffer commandBuffer,
    memset(&st->dyn_rp, 0, sizeof(st->dyn_rp));
    memset(&st->dyn_fb, 0, sizeof(st->dyn_fb));
 
-   VkClearValue clear_vals[2];
+   VkClearValue clear_vals[TU5_MAX_MRTS + 1];
    memset(clear_vals, 0, sizeof(clear_vals));
 
-   if (pRenderingInfo->colorAttachmentCount > 0 && pRenderingInfo->pColorAttachments) {
-      const VkRenderingAttachmentInfo *ca = &pRenderingInfo->pColorAttachments[0];
+   uint32_t ca_count = MIN2(pRenderingInfo->colorAttachmentCount, TU5_MAX_MRTS);
+   for (uint32_t i = 0; i < ca_count && pRenderingInfo->pColorAttachments; i++) {
+      const VkRenderingAttachmentInfo *ca = &pRenderingInfo->pColorAttachments[i];
       struct tu5_image_view *civ = (struct tu5_image_view *)(uintptr_t)ca->imageView;
       if (civ && civ->image) {
-         st->dyn_fb.color = civ->image;
-         st->dyn_fb.width = pRenderingInfo->renderArea.offset.x + pRenderingInfo->renderArea.extent.width;
-         st->dyn_fb.height = pRenderingInfo->renderArea.offset.y + pRenderingInfo->renderArea.extent.height;
-         if (st->dyn_fb.width == 0 || st->dyn_fb.width > civ->image->width)
-            st->dyn_fb.width = civ->image->width;
-         if (st->dyn_fb.height == 0 || st->dyn_fb.height > civ->image->height)
-            st->dyn_fb.height = civ->image->height;
-         st->dyn_rp.load_op = ca->loadOp;
-         clear_vals[0] = ca->clearValue;
+         uint32_t idx = st->dyn_fb.color_count++;
+         st->dyn_fb.colors[idx] = civ->image;
+         if (!st->dyn_fb.color)
+            st->dyn_fb.color = civ->image;
+         st->dyn_rp.color_att_idx[idx] = idx;
+         st->dyn_rp.color_load_op[idx] = ca->loadOp;
+         st->dyn_rp.color_count = st->dyn_fb.color_count;
+         clear_vals[idx] = ca->clearValue;
+         if (!st->dyn_fb.width) {
+            st->dyn_fb.width = pRenderingInfo->renderArea.offset.x + pRenderingInfo->renderArea.extent.width;
+            if (st->dyn_fb.width == 0 || st->dyn_fb.width > civ->image->width)
+               st->dyn_fb.width = civ->image->width;
+         }
+         if (!st->dyn_fb.height) {
+            st->dyn_fb.height = pRenderingInfo->renderArea.offset.y + pRenderingInfo->renderArea.extent.height;
+            if (st->dyn_fb.height == 0 || st->dyn_fb.height > civ->image->height)
+               st->dyn_fb.height = civ->image->height;
+         }
+         if (civ->image->samples > st->dyn_fb.samples)
+            st->dyn_fb.samples = civ->image->samples;
+         if (i == 0 && ca->resolveMode != VK_RESOLVE_MODE_NONE && ca->resolveImageView != VK_NULL_HANDLE) {
+            struct tu5_image_view *riv = (struct tu5_image_view *)(uintptr_t)ca->resolveImageView;
+            if (riv && riv->image) {
+               st->dyn_fb.resolve = riv->image;
+               st->dyn_rp.has_resolve = true;
+            }
+         }
       }
+   }
+   if (st->dyn_rp.color_count > 0) {
+      st->dyn_rp.load_op = st->dyn_rp.color_load_op[0];
+      st->dyn_rp.samples = MAX2(1u, st->dyn_fb.samples);
    }
 
    const VkRenderingAttachmentInfo *da = pRenderingInfo->pDepthAttachment;
@@ -2436,10 +2558,11 @@ tu5_CmdBeginRendering(VkCommandBuffer commandBuffer,
       if (div && div->image) {
          st->dyn_fb.depth = div->image;
          st->dyn_rp.has_depth = true;
+         st->dyn_rp.depth_att_idx = st->dyn_fb.color_count;
          st->dyn_rp.depth_format = div->image->format;
          st->dyn_rp.depth_load_op = da ? da->loadOp : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
          st->dyn_rp.stencil_load_op = sa ? sa->loadOp : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-         clear_vals[1] = dsa->clearValue;
+         clear_vals[st->dyn_rp.depth_att_idx] = dsa->clearValue;
          if (!st->dyn_fb.width)
             st->dyn_fb.width = div->image->width;
          if (!st->dyn_fb.height)
@@ -2450,12 +2573,13 @@ tu5_CmdBeginRendering(VkCommandBuffer commandBuffer,
    if (!st->dyn_fb.color && !st->dyn_fb.depth)
       return;
 
+   uint32_t clear_cnt = st->dyn_fb.color_count + (st->dyn_rp.has_depth ? 1u : 0u);
    VkRenderPassBeginInfo rpbi = {
       .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
       .renderPass = (VkRenderPass)(uintptr_t)&st->dyn_rp,
       .framebuffer = (VkFramebuffer)(uintptr_t)&st->dyn_fb,
       .renderArea = pRenderingInfo->renderArea,
-      .clearValueCount = st->dyn_rp.has_depth ? 2u : 1u,
+      .clearValueCount = clear_cnt,
       .pClearValues = clear_vals,
    };
    tu5_CmdBeginRenderPass(commandBuffer, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
@@ -2490,16 +2614,28 @@ tu5_CreateFramebuffer(VkDevice device,
    if (!fb)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    vk_object_base_init(&dev->vk, &fb->base, VK_OBJECT_TYPE_FRAMEBUFFER);
-   if (pCreateInfo->attachmentCount > 0 && pCreateInfo->pAttachments) {
+   for (uint32_t a = 0; a < pCreateInfo->attachmentCount && pCreateInfo->pAttachments; a++) {
       struct tu5_image_view *iv =
-         (struct tu5_image_view *)(uintptr_t)pCreateInfo->pAttachments[0];
-      fb->color = iv ? iv->image : NULL;
+         (struct tu5_image_view *)(uintptr_t)pCreateInfo->pAttachments[a];
+      struct tu5_image *im = iv ? iv->image : NULL;
+      if (im && tu5_vkfmt_is_depth_stencil(im->format)) {
+         if (!fb->depth)
+            fb->depth = im;
+      } else if (im && fb->color_count == 0 && im->samples > 1u) {
+         fb->colors[fb->color_count++] = im;
+         fb->samples = im->samples;
+      } else if (fb->samples > 1u && !fb->resolve && im && im->samples <= 1u) {
+         fb->resolve = im;
+      } else if (fb->color_count < TU5_MAX_MRTS) {
+         fb->colors[fb->color_count++] = im;
+         if (im && im->samples > fb->samples)
+            fb->samples = im->samples;
+      }
    }
-   if (pCreateInfo->attachmentCount > 1 && pCreateInfo->pAttachments) {
-      struct tu5_image_view *iv =
-         (struct tu5_image_view *)(uintptr_t)pCreateInfo->pAttachments[1];
-      fb->depth = iv ? iv->image : NULL;
-   }
+   if (fb->samples == 0)
+      fb->samples = 1u;
+   if (fb->color_count > 0)
+      fb->color = fb->colors[0];
    fb->width = pCreateInfo->width;
    fb->height = pCreateInfo->height;
    *pFramebuffer = (VkFramebuffer)(uintptr_t)fb;
@@ -2839,10 +2975,20 @@ tu5_CreateGraphicsPipelines(VkDevice device,
             gp->gras_su_cntl |= 0x4u; /* FRONT_CW */
       }
       gp->color_write_mask = 0xf;
+      for (uint32_t m = 0; m < TU5_MAX_MRTS; m++)
+         gp->mrt_write_mask[m] = 0xf;
       if (ci->pColorBlendState && ci->pColorBlendState->pAttachments) {
-         gp->blend_att = ci->pColorBlendState->pAttachments[0];
-         gp->blend_enable = gp->blend_att.blendEnable != VK_FALSE;
-         gp->color_write_mask = gp->blend_att.colorWriteMask;
+         uint32_t bc = MIN2(ci->pColorBlendState->attachmentCount, TU5_MAX_MRTS);
+         for (uint32_t m = 0; m < bc; m++) {
+            gp->mrt_blend_att[m] = ci->pColorBlendState->pAttachments[m];
+            gp->mrt_blend_enable[m] = gp->mrt_blend_att[m].blendEnable != VK_FALSE;
+            gp->mrt_write_mask[m] = gp->mrt_blend_att[m].colorWriteMask & 0xfu;
+         }
+         if (bc > 0) {
+            gp->blend_att = gp->mrt_blend_att[0];
+            gp->blend_enable = gp->mrt_blend_enable[0];
+            gp->color_write_mask = gp->mrt_write_mask[0];
+         }
          memcpy(gp->blend_constants, ci->pColorBlendState->blendConstants, sizeof(gp->blend_constants));
       }
       if (ci->pDepthStencilState) {
@@ -2891,10 +3037,17 @@ tu5_CreateGraphicsPipelines(VkDevice device,
          gp->fs_branchstack = MAX2(ir3_shader_branchstack_hw(fs), 4u);
 
          uint32_t pos_regid = ir3_find_output_regid(vs, VARYING_SLOT_POS);
-         uint32_t color0_regid = ir3_find_output_regid(fs, FRAG_RESULT_DATA0);
-         if (!VALIDREG(color0_regid))
-            color0_regid = ir3_find_output_regid(fs, FRAG_RESULT_COLOR);
-         gp->color0_regid = color0_regid;
+         uint32_t mrt_cnt = 0;
+         for (uint32_t m = 0; m < TU5_MAX_MRTS; m++) {
+            uint32_t rid = ir3_find_output_regid(fs, (gl_frag_result)(FRAG_RESULT_DATA0 + m));
+            if (m == 0 && !VALIDREG(rid))
+               rid = ir3_find_output_regid(fs, FRAG_RESULT_COLOR);
+            gp->color_regid[m] = rid;
+            if (VALIDREG(rid))
+               mrt_cnt = m + 1u;
+         }
+         gp->mrt_count = mrt_cnt ? mrt_cnt : 1u;
+         gp->color0_regid = gp->color_regid[0];
 
          uint32_t ij_persp = ir3_find_sysval_regid(fs, SYSTEM_VALUE_BARYCENTRIC_PERSP_PIXEL);
          uint32_t ij_linear = ir3_find_sysval_regid(fs, SYSTEM_VALUE_BARYCENTRIC_LINEAR_PIXEL);
@@ -3275,13 +3428,34 @@ tu5_gpu_clear_u32(struct tu_cmd_buffer *cmd, uint64_t dst_iova,
    return true;
 }
 
+static void
+tu5_emit_msaa(struct tu_cs *cs, uint32_t nr_samples)
+{
+   enum a3xx_msaa_samples s = (nr_samples >= 4u) ? MSAA_FOUR :
+                              (nr_samples >= 2u) ? MSAA_TWO : MSAA_ONE;
+   uint32_t dest = (uint32_t)s | ((s == MSAA_ONE) ? (1u << 2) : 0u);
+   tu_cs_emit_pkt4(cs, 0x0000e704 /* TPL1_TP_RAS_MSAA_CNTL */, 2);
+   tu_cs_emit(cs, (uint32_t)s);
+   tu_cs_emit(cs, dest);
+   tu_cs_emit_pkt4(cs, REG_A5XX_RB_RAS_MSAA_CNTL, 2);
+   tu_cs_emit(cs, (uint32_t)s);
+   tu_cs_emit(cs, dest);
+   tu_cs_emit_pkt4(cs, REG_A5XX_GRAS_SC_RAS_MSAA_CNTL, 2);
+   tu_cs_emit(cs, (uint32_t)s);
+   tu_cs_emit(cs, dest);
+}
+
 static bool
 tu5_rp_can_gmem(const struct tu5_cmd_state *st)
 {
-   if (!st->bound_fb || !st->bound_fb->color || st->bound_fb->depth)
+   if (!st->bound_fb || !st->bound_fb->color || st->bound_fb->depth ||
+       st->bound_fb->color_count > 1)
       return false;
    const struct tu5_image *img = st->bound_fb->color;
+   uint32_t samples = MAX2(1u, st->bound_fb->samples);
    if (img->bpp != 4 || (img->pitch & 63u) != 0)
+      return false;
+   if (samples > 1u && st->bound_rp && st->bound_rp->load_op == VK_ATTACHMENT_LOAD_OP_LOAD)
       return false;
    if (img->format != VK_FORMAT_R8G8B8A8_UNORM &&
        img->format != VK_FORMAT_R8G8B8A8_SRGB &&
@@ -3350,16 +3524,30 @@ tu5_CmdBeginRenderPass(VkCommandBuffer commandBuffer,
    struct tu5_image *img = st->bound_fb->color;
    struct tu_cs *cs = &cmd->cs;
 
-   /* Enable A530 GMEM (tiled) path for eligible single-color passes */
+   /* Enable A530 GMEM (tiled) path for eligible single-color passes (1x/2x/4x MSAA) */
    if (tu5_rp_can_gmem(st)) {
-      tu5_calc_gmem_bins(img->width, img->height, img->bpp,
+      uint32_t nr_samples = MAX2(1u, st->bound_fb->samples);
+      tu5_calc_gmem_bins(img->width, img->height, img->bpp * nr_samples,
                          &st->gmem_bin_w, &st->gmem_bin_h);
       uint32_t nbx = (img->width + st->gmem_bin_w - 1u) / st->gmem_bin_w;
       uint32_t nby = (img->height + st->gmem_bin_h - 1u) / st->gmem_bin_h;
       uint32_t nbins = nbx * nby;
-      /* Park A530 HW binning for v0.1.2 (intermittent empty VSC streams; revisit in v0.1.3) */
-      (void)nbins;
-      st->gmem_binning = false;
+      /* Runtime toggle for A530 HW binning (default off: setprop debug.tu5.binning 1) */
+      static int (*pfn_prop_get)(const char *, char *) = NULL;
+      static bool prop_looked = false;
+      if (!prop_looked) {
+         prop_looked = true;
+         pfn_prop_get = (int (*)(const char *, char *))
+            dlsym(RTLD_DEFAULT, "__system_property_get");
+      }
+      bool want_binning = false;
+      if (pfn_prop_get) {
+         char bval[92];
+         bval[0] = '\0';
+         if (pfn_prop_get("debug.tu5.binning", bval) > 0 && bval[0] == '1')
+            want_binning = true;
+      }
+      st->gmem_binning = (want_binning && nbins > 1u && nbins <= 16u);
       if (st->bound_rp && st->bound_rp->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR &&
           pRenderPassBegin->clearValueCount > 0 && pRenderPassBegin->pClearValues) {
          const float *c = pRenderPassBegin->pClearValues[0].color.float32;
@@ -3383,41 +3571,53 @@ tu5_CmdBeginRenderPass(VkCommandBuffer commandBuffer,
       return;
    }
 
-   /* Optional LOAD_OP_CLEAR directly into the linear RGBA8 buffer */
-   if (st->bound_rp && st->bound_rp->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR &&
-       pRenderPassBegin->clearValueCount > 0 && pRenderPassBegin->pClearValues) {
-      const float *c = pRenderPassBegin->pClearValues[0].color.float32;
-      uint32_t rgba = tu5_pack_unorm8(c[0]) |
-                      (tu5_pack_unorm8(c[1]) << 8) |
-                      (tu5_pack_unorm8(c[2]) << 16) |
-                      (tu5_pack_unorm8(c[3]) << 24);
-      uint64_t iova = img->iova;
-      uint32_t remaining = (img->pitch * img->height) / 4;
-      if (!tu5_gpu_clear_u32(cmd, iova, remaining, rgba)) {
-         while (remaining > 0) {
-            uint32_t chunk = (remaining > 4096) ? 4096 : remaining;
-            tu_cs_reserve_space(cs, chunk + 3);
-            tu_cs_emit_pkt7(cs, CP_MEM_WRITE, chunk + 2);
-            tu_cs_emit_qw(cs, iova);
-            for (uint32_t i = 0; i < chunk; i++)
-               tu_cs_emit(cs, rgba);
-            iova += (uint64_t)chunk * 4;
-            remaining -= chunk;
+   /* Optional LOAD_OP_CLEAR directly into linear color buffer(s) */
+   if (st->bound_rp && pRenderPassBegin->clearValueCount > 0 && pRenderPassBegin->pClearValues) {
+      uint32_t cc = MAX2(1u, st->bound_fb->color_count);
+      for (uint32_t m = 0; m < cc; m++) {
+         struct tu5_image *cimg = st->bound_fb->colors[m] ? st->bound_fb->colors[m] : (m == 0 ? img : NULL);
+         if (!cimg || !cimg->iova)
+            continue;
+         uint32_t att_idx = (st->bound_rp->color_count > m) ? st->bound_rp->color_att_idx[m] : m;
+         VkAttachmentLoadOp lop = (st->bound_rp->color_count > m) ? st->bound_rp->color_load_op[m] : st->bound_rp->load_op;
+         if (lop != VK_ATTACHMENT_LOAD_OP_CLEAR || att_idx >= pRenderPassBegin->clearValueCount)
+            continue;
+         const float *c = pRenderPassBegin->pClearValues[att_idx].color.float32;
+         bool is_bgra = (cimg->format == VK_FORMAT_B8G8R8A8_UNORM ||
+                         cimg->format == VK_FORMAT_B8G8R8A8_SRGB);
+         uint32_t rgba = tu5_pack_unorm8(is_bgra ? c[2] : c[0]) |
+                         (tu5_pack_unorm8(c[1]) << 8) |
+                         (tu5_pack_unorm8(is_bgra ? c[0] : c[2]) << 16) |
+                         (tu5_pack_unorm8(c[3]) << 24);
+         uint64_t iova = cimg->iova;
+         uint32_t remaining = (cimg->pitch * cimg->height) / 4;
+         if (!tu5_gpu_clear_u32(cmd, iova, remaining, rgba)) {
+            while (remaining > 0) {
+               uint32_t chunk = (remaining > 4096) ? 4096 : remaining;
+               tu_cs_reserve_space(cs, chunk + 3);
+               tu_cs_emit_pkt7(cs, CP_MEM_WRITE, chunk + 2);
+               tu_cs_emit_qw(cs, iova);
+               for (uint32_t i = 0; i < chunk; i++)
+                  tu_cs_emit(cs, rgba);
+               iova += (uint64_t)chunk * 4;
+               remaining -= chunk;
+            }
+            tu_cs_emit_wfi(cs);
          }
-         tu_cs_emit_wfi(cs);
       }
    }
 
    /* Optional depth/stencil clear */
    if (st->bound_rp && st->bound_rp->has_depth && st->bound_fb->depth &&
-       pRenderPassBegin->clearValueCount > 1 && pRenderPassBegin->pClearValues) {
+       st->bound_rp->depth_att_idx < pRenderPassBegin->clearValueCount &&
+       pRenderPassBegin->pClearValues) {
       struct tu5_image *dimg = st->bound_fb->depth;
       bool is_s8 = (dimg->format == VK_FORMAT_S8_UINT);
       bool is_d24s8 = (dimg->format == VK_FORMAT_D24_UNORM_S8_UINT ||
                        dimg->format == VK_FORMAT_X8_D24_UNORM_PACK32);
       uint32_t drem = (dimg->pitch * dimg->height) / 4;
       if (is_s8 && st->bound_rp->stencil_load_op == VK_ATTACHMENT_LOAD_OP_CLEAR) {
-         uint8_t sref = (uint8_t)(pRenderPassBegin->pClearValues[1].depthStencil.stencil & 0xffu);
+         uint8_t sref = (uint8_t)(pRenderPassBegin->pClearValues[st->bound_rp->depth_att_idx].depthStencil.stencil & 0xffu);
          uint32_t sval = (uint32_t)sref * 0x01010101u;
          if (!tu5_gpu_clear_u32(cmd, dimg->iova, drem, sval)) {
             uint64_t diova = dimg->iova;
@@ -3436,9 +3636,9 @@ tu5_CmdBeginRenderPass(VkCommandBuffer commandBuffer,
       } else if (!is_s8 && (st->bound_rp->depth_load_op == VK_ATTACHMENT_LOAD_OP_CLEAR ||
                             st->bound_rp->stencil_load_op == VK_ATTACHMENT_LOAD_OP_CLEAR)) {
          uint32_t dval = is_d24s8
-            ? (((uint32_t)(CLAMP(pRenderPassBegin->pClearValues[1].depthStencil.depth, 0.0f, 1.0f) * 16777215.0f + 0.5f) << 8) |
-               (pRenderPassBegin->pClearValues[1].depthStencil.stencil & 0xffu))
-            : fui(pRenderPassBegin->pClearValues[1].depthStencil.depth);
+            ? (((uint32_t)(CLAMP(pRenderPassBegin->pClearValues[st->bound_rp->depth_att_idx].depthStencil.depth, 0.0f, 1.0f) * 16777215.0f + 0.5f) << 8) |
+               (pRenderPassBegin->pClearValues[st->bound_rp->depth_att_idx].depthStencil.stencil & 0xffu))
+            : fui(pRenderPassBegin->pClearValues[st->bound_rp->depth_att_idx].depthStencil.depth);
          if (!tu5_gpu_clear_u32(cmd, dimg->iova, drem, dval)) {
             uint64_t diova = dimg->iova;
             while (drem > 0) {
@@ -3452,6 +3652,16 @@ tu5_CmdBeginRenderPass(VkCommandBuffer commandBuffer,
                drem -= chunk;
             }
             tu_cs_emit_wfi(cs);
+         }
+         /* Initialize LRZ fast-clear header (0) and LRZ buffer (packed Z16_UNORM) */
+         if (dimg->lrz_bo && st->bound_rp->depth_load_op == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+            uint16_t z16 = (uint16_t)(CLAMP(pRenderPassBegin->pClearValues[st->bound_rp->depth_att_idx].depthStencil.depth, 0.0f, 1.0f) * 65535.0f + 0.5f);
+            uint32_t lrz_fill = (uint32_t)z16 | ((uint32_t)z16 << 16);
+            uint32_t lrz_data_dw = (uint32_t)((dimg->lrz_bo->size - 0x1000u) / 4u);
+            tu5_gpu_clear_u32(cmd, dimg->lrz_bo->iova, 0x1000u / 4u, 0u);
+            tu5_gpu_clear_u32(cmd, dimg->lrz_bo->iova + 0x1000u, lrz_data_dw, lrz_fill);
+            dimg->lrz_valid = true;
+            dimg->lrz_dir = 0;
          }
       }
    }
@@ -3638,6 +3848,21 @@ tu5_CmdBeginRenderPass(VkCommandBuffer commandBuffer,
       tu_cs_emit(cs, 0);
       tu_cs_emit(cs, 0);
       tu_cs_emit(cs, 0);
+      if (dimg->lrz_bo) {
+         tu_cs_emit_pkt4(cs, REG_A5XX_GRAS_LRZ_BUFFER_BASE_LO, 3);
+         tu_cs_emit_qw(cs, dimg->lrz_bo->iova + 0x1000u);
+         tu_cs_emit(cs, dimg->lrz_pitch >> 5);
+         tu_cs_emit_pkt4(cs, REG_A5XX_GRAS_LRZ_FAST_CLEAR_BASE_LO, 2);
+         tu_cs_emit_qw(cs, dimg->lrz_bo->iova);
+      } else {
+         tu_cs_emit_pkt4(cs, REG_A5XX_GRAS_LRZ_BUFFER_BASE_LO, 3);
+         tu_cs_emit(cs, 0);
+         tu_cs_emit(cs, 0);
+         tu_cs_emit(cs, 0);
+         tu_cs_emit_pkt4(cs, REG_A5XX_GRAS_LRZ_FAST_CLEAR_BASE_LO, 2);
+         tu_cs_emit(cs, 0);
+         tu_cs_emit(cs, 0);
+      }
    } else {
       tu_cs_emit_pkt4(cs, REG_A5XX_RB_DEPTH_BUFFER_INFO, 5);
       tu_cs_emit(cs, 0);
@@ -3653,36 +3878,35 @@ tu5_CmdBeginRenderPass(VkCommandBuffer commandBuffer,
    tu_cs_emit_pkt4(cs, REG_A5XX_RB_STENCIL_CONTROL, 1);
    tu_cs_emit(cs, 0);
 
-   /* MRT0: linear color format; PITCH/ARRAY_PITCH are >> 6 */
-   tu_cs_emit_pkt4(cs, REG_A5XX_RB_MRT_BUF_INFO(0), 5);
-   tu_cs_emit(cs, tu5_vkfmt_to_rb_info(img->format));
-   tu_cs_emit(cs, img->pitch >> 6);
-   tu_cs_emit(cs, (img->pitch * img->height) >> 6);
-   tu_cs_emit_qw(cs, img->iova);
+   /* MRT0..7: linear color formats; PITCH/ARRAY_PITCH are >> 6 */
+   uint32_t fb_mrts = MAX2(1u, MIN2(st->bound_fb->color_count, TU5_MAX_MRTS));
+   for (uint32_t m = 0; m < TU5_MAX_MRTS; m++) {
+      struct tu5_image *cimg = (m < fb_mrts) ? (st->bound_fb->colors[m] ? st->bound_fb->colors[m] : (m == 0 ? img : NULL)) : NULL;
+      if (cimg && cimg->iova) {
+         tu_cs_emit_pkt4(cs, REG_A5XX_RB_MRT_BUF_INFO(m), 5);
+         tu_cs_emit(cs, tu5_vkfmt_to_rb_info(cimg->format));
+         tu_cs_emit(cs, cimg->pitch >> 6);
+         tu_cs_emit(cs, (cimg->pitch * cimg->height) >> 6);
+         tu_cs_emit_qw(cs, cimg->iova);
 
-   tu_cs_emit_pkt4(cs, REG_A5XX_SP_FS_MRT_REG(0), 1);
-   tu_cs_emit(cs, tu5_vkfmt_to_sp_mrt(img->format));
+         tu_cs_emit_pkt4(cs, REG_A5XX_SP_FS_MRT_REG(m), 1);
+         tu_cs_emit(cs, tu5_vkfmt_to_sp_mrt(cimg->format));
 
-   tu_cs_emit_pkt4(cs, REG_A5XX_RB_MRT_FLAG_BUFFER(0), 4);
-   tu_cs_emit(cs, 0);
-   tu_cs_emit(cs, 0);
-   tu_cs_emit(cs, 0);
-   tu_cs_emit(cs, 0);
-
-   for (uint32_t m = 1; m < 8; m++) {
-      tu_cs_emit_pkt4(cs, REG_A5XX_RB_MRT_BUF_INFO(m), 1);
-      tu_cs_emit(cs, A5XX_RB5_NONE);
-      tu_cs_emit_pkt4(cs, REG_A5XX_SP_FS_MRT_REG(m), 1);
-      tu_cs_emit(cs, A5XX_RB5_NONE);
+         tu_cs_emit_pkt4(cs, REG_A5XX_RB_MRT_FLAG_BUFFER(m), 4);
+         tu_cs_emit(cs, 0);
+         tu_cs_emit(cs, 0);
+         tu_cs_emit(cs, 0);
+         tu_cs_emit(cs, 0);
+      } else {
+         tu_cs_emit_pkt4(cs, REG_A5XX_RB_MRT_BUF_INFO(m), 1);
+         tu_cs_emit(cs, A5XX_RB5_NONE);
+         tu_cs_emit_pkt4(cs, REG_A5XX_SP_FS_MRT_REG(m), 1);
+         tu_cs_emit(cs, A5XX_RB5_NONE);
+      }
    }
 
-   /* Single-sample MSAA (TPL1 + RB + GRAS per fd5 emit_msaa) */
-   tu_cs_emit_pkt4(cs, REG_A5XX_TPL1_TP_RAS_MSAA_CNTL, 2);
-   tu_cs_emit(cs, 0);
-   tu_cs_emit(cs, 0x4); /* MSAA_DISABLE */
-   tu_cs_emit_pkt4(cs, REG_A5XX_RB_RAS_MSAA_CNTL, 2);
-   tu_cs_emit(cs, 0);
-   tu_cs_emit(cs, 0x4); /* MSAA_DISABLE */
+   /* MSAA (TPL1 + RB + GRAS per fd5 emit_msaa) */
+   tu5_emit_msaa(cs, MAX2(1u, st->bound_fb->samples));
    tu_cs_emit_pkt4(cs, REG_A5XX_GRAS_SC_RAS_MSAA_CNTL, 2);
    tu_cs_emit(cs, 0);
    tu_cs_emit(cs, 0x4); /* MSAA_DISABLE */
@@ -3869,6 +4093,31 @@ tu5_emit_draw_to_cs(VkCommandBuffer commandBuffer,
    /* Disable early-Z/early-stencil when FS can discard or write depth (fd5_emit.c:573-587). */
    bool fragz = fs->no_earlyz || fs->has_kill || fs->writes_pos;
    uint32_t dp_cntl = (fragz ? 1u : 0u) | ((fragz && fs->fragcoord_compmask != 0) ? 2u : 0u);
+   uint32_t lrz_cntl = 0;
+   struct tu5_image *dimg = st->bound_fb->depth;
+   if (!is_binning && dimg && dimg->lrz_bo && dimg->lrz_valid && dtest && !fragz) {
+      uint32_t dir = 0;
+      if (gp->depth_compare_op == VK_COMPARE_OP_LESS ||
+          gp->depth_compare_op == VK_COMPARE_OP_LESS_OR_EQUAL)
+         dir = 1u;
+      else if (gp->depth_compare_op == VK_COMPARE_OP_GREATER ||
+               gp->depth_compare_op == VK_COMPARE_OP_GREATER_OR_EQUAL)
+         dir = 2u;
+      if (dir != 0u) {
+         if (dimg->lrz_dir == 0u || dimg->lrz_dir == dir) {
+            dimg->lrz_dir = dir;
+            lrz_cntl = A5XX_GRAS_LRZ_CNTL_ENABLE |
+                       ((dir == 2u) ? A5XX_GRAS_LRZ_CNTL_GREATER : 0u) |
+                       (dwrite ? A5XX_GRAS_LRZ_CNTL_LRZ_WRITE : 0u);
+         } else {
+            /* Depth compare direction flipped: invalidate LRZ until next clear */
+            dimg->lrz_valid = false;
+            dimg->lrz_dir = 0u;
+         }
+      }
+   }
+   tu_cs_emit_pkt4(cs, REG_A5XX_GRAS_LRZ_CNTL, 1);
+   tu_cs_emit(cs, lrz_cntl);
    tu_cs_emit_pkt4(cs, REG_A5XX_RB_DEPTH_PLANE_CNTL, 1);
    tu_cs_emit(cs, dp_cntl);
    tu_cs_emit_pkt4(cs, REG_A5XX_GRAS_SU_DEPTH_PLANE_CNTL, 1);
@@ -3939,30 +4188,43 @@ tu5_emit_draw_to_cs(VkCommandBuffer commandBuffer,
       }
       const struct ir3_shader_linkage &l = *lp;
 
-      /* Blend / write mask (ROP_COPY=12, COMPONENT_ENABLE=mask) */
-      uint32_t mask = gp->color_write_mask & 0xf;
-      uint32_t mrt_ctrl = (12u << 3) | (mask << 7);
-      uint32_t blend_ctrl = 0;
-      uint32_t sp_blend = (1u << 8); /* SP_BLEND_CNTL_UNK8 (fd5_blend.c & A6xx tu_pipeline.cc) */
-      if (gp->blend_enable) {
-         mrt_ctrl |= (1u << 0) | (1u << 1); /* BLEND | BLEND2 */
-         blend_ctrl = tu5_blend_factor(gp->blend_att.srcColorBlendFactor) |
-                      (tu5_blend_op(gp->blend_att.colorBlendOp) << 5) |
-                      (tu5_blend_factor(gp->blend_att.dstColorBlendFactor) << 8) |
-                      (tu5_blend_factor(gp->blend_att.srcAlphaBlendFactor) << 16) |
-                      (tu5_blend_op(gp->blend_att.alphaBlendOp) << 21) |
-                      (tu5_blend_factor(gp->blend_att.dstAlphaBlendFactor) << 24);
-         sp_blend |= 1u;
+      /* Per-MRT blend / write mask (ROP_COPY=12, COMPONENT_ENABLE=mask) */
+      uint32_t fb_mrts = MAX2(1u, MIN2(st->bound_fb->color_count, TU5_MAX_MRTS));
+      uint32_t draw_mrts = is_binning ? 0u : MIN2(fb_mrts, MAX2(1u, gp->mrt_count));
+      uint32_t render_components = 0;
+      bool any_blend = false;
+      for (uint32_t m = 0; m < draw_mrts; m++) {
+         uint32_t mask = gp->mrt_write_mask[m] & 0xfu;
+         uint32_t mrt_ctrl = (12u << 3) | (mask << 7);
+         uint32_t blend_ctrl = 0;
+         if (gp->mrt_blend_enable[m]) {
+            any_blend = true;
+            mrt_ctrl |= (1u << 0) | (1u << 1); /* BLEND | BLEND2 */
+            const VkPipelineColorBlendAttachmentState *ba = &gp->mrt_blend_att[m];
+            blend_ctrl = tu5_blend_factor(ba->srcColorBlendFactor) |
+                         (tu5_blend_op(ba->colorBlendOp) << 5) |
+                         (tu5_blend_factor(ba->dstColorBlendFactor) << 8) |
+                         (tu5_blend_factor(ba->srcAlphaBlendFactor) << 16) |
+                         (tu5_blend_op(ba->alphaBlendOp) << 21) |
+                         (tu5_blend_factor(ba->dstAlphaBlendFactor) << 24);
+         }
+         render_components |= (mask << (m * 4u));
+         tu_cs_emit_pkt4(cs, REG_A5XX_RB_MRT_CONTROL(m), 2);
+         tu_cs_emit(cs, mrt_ctrl);
+         tu_cs_emit(cs, blend_ctrl);
       }
-      tu_cs_emit_pkt4(cs, REG_A5XX_RB_MRT_CONTROL(0), 2);
-      tu_cs_emit(cs, is_binning ? 0u : mrt_ctrl);
-      tu_cs_emit(cs, is_binning ? 0u : blend_ctrl);
+      if (is_binning) {
+         tu_cs_emit_pkt4(cs, REG_A5XX_RB_MRT_CONTROL(0), 2);
+         tu_cs_emit(cs, 0u);
+         tu_cs_emit(cs, 0u);
+      }
+      uint32_t sp_blend = (1u << 8) | (any_blend ? 1u : 0u); /* SP_BLEND_CNTL_UNK8 */
       tu_cs_emit_pkt4(cs, REG_A5XX_RB_RENDER_COMPONENTS, 1);
-      tu_cs_emit(cs, is_binning ? 0u : mask);
+      tu_cs_emit(cs, render_components);
       tu_cs_emit_pkt4(cs, REG_A5XX_SP_BLEND_CNTL, 1);
-      tu_cs_emit(cs, is_binning ? (1u << 8) : sp_blend);
+      tu_cs_emit(cs, sp_blend);
       tu_cs_emit_pkt4(cs, REG_A5XX_RB_BLEND_CNTL, 1);
-      tu_cs_emit(cs, is_binning ? 0xffff0000u : ((gp->blend_enable ? 1u : 0u) | 0xffff0000u));
+      tu_cs_emit(cs, (any_blend ? 1u : 0u) | 0xffff0000u);
 
       /* Shader configs */
       tu_cs_emit_pkt4(cs, REG_A5XX_HLSQ_VS_CONFIG, 5);
@@ -4101,18 +4363,18 @@ tu5_emit_draw_to_cs(VkCommandBuffer commandBuffer,
       tu_cs_emit(cs, is_binning ? 0u : ij_mask);
       tu_cs_emit(cs, is_binning ? 0u : rb_rc1);
 
-      uint32_t nr_mrt = is_binning ? 0u : 1u;
+      uint32_t nr_mrt = is_binning ? 0u : MIN2(MAX2(1u, st->bound_fb->color_count), MAX2(1u, gp->mrt_count));
       tu_cs_emit_pkt4(cs, REG_A5XX_SP_FS_OUTPUT_CNTL, 1);
       tu_cs_emit(cs, nr_mrt | (0xfcu << 5) | (0xfcu << 13));
       tu_cs_emit_pkt4(cs, REG_A5XX_RB_FS_OUTPUT_CNTL, 1);
       tu_cs_emit(cs, nr_mrt); /* MRT(nr_mrt) */
       tu_cs_emit_pkt4(cs, REG_A5XX_SP_FS_OUTPUT_REG(0), 8);
-      uint32_t out0 = is_binning ? 0u :
-                      ((color0_regid & 0xff) |
-                      ((color0_regid & A5XX_HALF_REG_ID) ? (1u << 8) : 0));
-      tu_cs_emit(cs, out0);
-      for (int m = 1; m < 8; m++)
-         tu_cs_emit(cs, 0);
+      for (uint32_t m = 0; m < TU5_MAX_MRTS; m++) {
+         uint32_t rid = (m < nr_mrt) ? gp->color_regid[m] : INVALID_REG;
+         uint32_t out_reg = (!is_binning && VALIDREG(rid)) ?
+                            ((rid & 0xffu) | ((rid & A5XX_HALF_REG_ID) ? (1u << 8) : 0u)) : 0u;
+         tu_cs_emit(cs, out_reg);
+      }
 
       tu_cs_emit_pkt4(cs, REG_A5XX_VPC_PACK, 1);
       tu_cs_emit(cs, (is_binning ? 0u : (fs->total_in & 0xff)) | (0xffu << 8)); /* NUMNONPOSVAR | PSIZELOC(0xff) */
@@ -4459,9 +4721,9 @@ tu5_emit_gmem_mrt_linear(struct tu_cs *cs, const struct tu5_image *img)
 
 static void
 tu5_emit_gmem_mrt_tiled(struct tu_cs *cs, const struct tu5_image *img,
-                        uint32_t bin_w, uint32_t bin_h)
+                        uint32_t bin_w, uint32_t bin_h, uint32_t nr_samples)
 {
-   uint32_t stride = bin_w * img->bpp;
+   uint32_t stride = bin_w * img->bpp * nr_samples;
    uint32_t size = stride * bin_h;
    tu_cs_emit_pkt4(cs, REG_A5XX_RB_MRT_BUF_INFO(0), 5);
    tu_cs_emit(cs, tu5_vkfmt_to_rb_info(img->format) | A5XX_RB_MRT_TILE5_2 | 0x800u);
@@ -4499,9 +4761,11 @@ tu5_emit_gmem_pass(struct tu_cmd_buffer *cmd, struct tu5_cmd_state *st,
 {
    struct tu_cs *cs = &cmd->cs;
    const struct tu5_image *img = st->bound_fb->color;
+   const struct tu5_image *dst_img = st->bound_fb->resolve ? st->bound_fb->resolve : img;
+   uint32_t nr_samples = MAX2(1u, st->bound_fb->samples);
    uint32_t bw = st->gmem_bin_w;
    uint32_t bh = st->gmem_bin_h;
-   uint32_t gmem_stride = bw * img->bpp;
+   uint32_t gmem_stride = bw * img->bpp * nr_samples;
    uint32_t gmem_size = gmem_stride * bh;
    uint32_t nbx = (img->width + bw - 1u) / bw;
    uint32_t nby = (img->height + bh - 1u) / bh;
@@ -4629,16 +4893,8 @@ tu5_emit_gmem_pass(struct tu_cmd_buffer *cmd, struct tu5_cmd_state *st,
    tu_cs_emit_pkt4(cs, REG_A5XX_VPC_SO_OVERRIDE, 1);
    tu_cs_emit(cs, 0);
 
-   tu5_emit_gmem_mrt_tiled(cs, img, bw, bh);
-   tu_cs_emit_pkt4(cs, 0x0000e704 /* TPL1_TP_RAS_MSAA_CNTL */, 2);
-   tu_cs_emit(cs, 0);
-   tu_cs_emit(cs, 1u << 2); /* MSAA_DISABLE */
-   tu_cs_emit_pkt4(cs, REG_A5XX_RB_RAS_MSAA_CNTL, 2);
-   tu_cs_emit(cs, 0);
-   tu_cs_emit(cs, 1u << 2); /* MSAA_DISABLE */
-   tu_cs_emit_pkt4(cs, REG_A5XX_GRAS_SC_RAS_MSAA_CNTL, 2);
-   tu_cs_emit(cs, 0);
-   tu_cs_emit(cs, 1u << 2); /* MSAA_DISABLE */
+   tu5_emit_gmem_mrt_tiled(cs, img, bw, bh, nr_samples);
+   tu5_emit_msaa(cs, nr_samples);
 
    /* Optional A530 HW binning pass (VSC_PIPE + CP_SET_BIN_DATA5) */
    bool do_binning = (st->gmem_binning && bin_end_entry > bin_start_entry && (nbx * nby) <= 16u);
@@ -4669,7 +4925,12 @@ tu5_emit_gmem_pass(struct tu_cmd_buffer *cmd, struct tu5_cmd_state *st,
    }
 
    if (do_binning) {
-      tu_cs_reserve_space(cs, 176 + (bin_end_entry - bin_start_entry) * 4u);
+      tu_cs_reserve_space(cs, 196 + (bin_end_entry - bin_start_entry) * 4u);
+      /* Zero VSC pipe size counters before binning so recycled slots never hold stale data */
+      tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 18);
+      tu_cs_emit_qw(cs, vsc_size_iova);
+      for (uint32_t p = 0; p < 16; p++)
+         tu_cs_emit(cs, 0);
       tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
       tu_cs_emit_pkt7(cs, CP_SET_VISIBILITY_OVERRIDE, 1);
       tu_cs_emit(cs, 1);
@@ -4831,16 +5092,8 @@ tu5_emit_gmem_pass(struct tu_cmd_buffer *cmd, struct tu5_cmd_state *st,
          /* tile_renderprep: render into GMEM */
          tu_cs_emit_pkt4(cs, REG_A5XX_RB_CNTL, 1);
          tu_cs_emit(cs, rb_dim);
-         tu5_emit_gmem_mrt_tiled(cs, img, bw, bh);
-         tu_cs_emit_pkt4(cs, 0x0000e704 /* TPL1_TP_RAS_MSAA_CNTL */, 2);
-         tu_cs_emit(cs, 0);
-         tu_cs_emit(cs, 1u << 2); /* MSAA_DISABLE */
-         tu_cs_emit_pkt4(cs, REG_A5XX_RB_RAS_MSAA_CNTL, 2);
-         tu_cs_emit(cs, 0);
-         tu_cs_emit(cs, 1u << 2); /* MSAA_DISABLE */
-         tu_cs_emit_pkt4(cs, REG_A5XX_GRAS_SC_RAS_MSAA_CNTL, 2);
-         tu_cs_emit(cs, 0);
-         tu_cs_emit(cs, 1u << 2); /* MSAA_DISABLE */
+         tu5_emit_gmem_mrt_tiled(cs, img, bw, bh, nr_samples);
+         tu5_emit_msaa(cs, nr_samples);
 
          /* Fast clear directly in on-chip GMEM (skips DRAM clear + mem2gmem) */
          if (need_fast_clear) {
@@ -4864,7 +5117,7 @@ tu5_emit_gmem_pass(struct tu_cmd_buffer *cmd, struct tu5_cmd_state *st,
          for (uint32_t e = start_entry; e < end_entry; e++)
             tu_cs_emit_ib(cs, &cmd->draw_cs.entries[e]);
 
-         /* tile_gmem2mem: GMEM tiled -> DRAM linear */
+         /* tile_gmem2mem: GMEM tiled -> DRAM linear (auto-resolves MSAA when resolve != NULL) */
          tu_cs_emit_pkt4(cs, REG_A5XX_RB_RENDER_CNTL, 1);
          tu_cs_emit(cs, 0); /* blit */
          tu_cs_emit_pkt4(cs, REG_A5XX_RB_BLIT_FLAG_DST_LO, 4);
@@ -4874,9 +5127,9 @@ tu5_emit_gmem_pass(struct tu_cmd_buffer *cmd, struct tu5_cmd_state *st,
          tu_cs_emit(cs, 0);
          tu_cs_emit_pkt4(cs, REG_A5XX_RB_RESOLVE_CNTL_3, 5);
          tu_cs_emit(cs, 0x00000004);
-         tu_cs_emit_qw(cs, img->iova);
-         tu_cs_emit(cs, img->pitch >> 6);
-         tu_cs_emit(cs, (img->pitch * img->height) >> 6);
+         tu_cs_emit_qw(cs, dst_img->iova);
+         tu_cs_emit(cs, dst_img->pitch >> 6);
+         tu_cs_emit(cs, (dst_img->pitch * dst_img->height) >> 6);
          tu_cs_emit_pkt4(cs, REG_A5XX_RB_BLIT_CNTL, 1);
          tu_cs_emit(cs, 0); /* BLIT_MRT0 */
          tu_cs_emit_pkt4(cs, REG_A5XX_RB_CLEAR_CNTL, 1);
@@ -4990,7 +5243,17 @@ tu5_CmdEndRenderPass(VkCommandBuffer commandBuffer)
    }
 
    struct tu_cs *cs = &cmd->cs;
-   tu_cs_reserve_space(cs, 32);
+   tu_cs_reserve_space(cs, 48);
+   if (st->bound_fb && st->bound_fb->depth && st->bound_fb->depth->lrz_bo &&
+       st->bound_fb->depth->lrz_valid) {
+      /* fd5_emit_lrz_flush() */
+      tu_cs_emit_pkt4(cs, REG_A5XX_GRAS_LRZ_CNTL, 1);
+      tu_cs_emit(cs, A5XX_GRAS_LRZ_CNTL_ENABLE);
+      tu_cs_emit_pkt7(cs, CP_EVENT_WRITE, 1);
+      tu_cs_emit(cs, CP_EVENT_WRITE_0_EVENT(LRZ_FLUSH));
+      tu_cs_emit_pkt4(cs, REG_A5XX_GRAS_LRZ_CNTL, 1);
+      tu_cs_emit(cs, 0);
+   }
 
    tu_cs_emit_pkt7(cs, CP_SKIP_IB2_ENABLE_GLOBAL, 1);
    tu_cs_emit(cs, 0);
